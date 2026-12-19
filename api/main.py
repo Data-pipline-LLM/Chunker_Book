@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -46,7 +47,17 @@ CHUNKER_LLM_MODEL = os.getenv("CHUNKER_LLM_MODEL", "auto")
 CHUNKER_LLM_API_KEY = os.getenv("CHUNKER_LLM_API_KEY", "")
 CHUNKER_LLM_TIMEOUT = int(os.getenv("CHUNKER_LLM_TIMEOUT", "240"))
 CHUNKER_LLM_CONCURRENCY = max(1, min(64, int(os.getenv("CHUNKER_LLM_CONCURRENCY", "16"))))
+CHUNKER_LLM_MAX_RETRIES = max(1, min(10, int(os.getenv("CHUNKER_LLM_MAX_RETRIES", "3"))))
 CHUNKER_LLM_MAX_OUTPUT_TOKENS = int(os.getenv("CHUNKER_LLM_MAX_OUTPUT_TOKENS", "1024"))
+# Transient semantic failures are requeued instead of becoming terminal immediately.
+# This preserves configured concurrency: the failed worker is released and the book
+# re-enters the executor later, at the tail of the queue.
+CHUNKER_TRANSIENT_MAX_REQUEUES = max(0, min(10, int(os.getenv("CHUNKER_TRANSIENT_MAX_REQUEUES", "3"))))
+CHUNKER_TRANSIENT_REQUEUE_BASE_SEC = max(1.0, float(os.getenv("CHUNKER_TRANSIENT_REQUEUE_BASE_SEC", "15")))
+CHUNKER_TRANSIENT_REQUEUE_MAX_SEC = max(
+    CHUNKER_TRANSIENT_REQUEUE_BASE_SEC,
+    float(os.getenv("CHUNKER_TRANSIENT_REQUEUE_MAX_SEC", "120")),
+)
 ATOMIZER_OVERLAP_LINES = int(os.getenv("ATOMIZER_OVERLAP_LINES", "8"))
 PLANNER_OVERLAP_UNITS = int(os.getenv("PLANNER_OVERLAP_UNITS", "4"))
 
@@ -301,6 +312,8 @@ def chunker_command(input_folder: Path, output_root: Path) -> list[str]:
         str(CHUNKER_LLM_CONCURRENCY),
         "--llm-timeout",
         str(CHUNKER_LLM_TIMEOUT),
+        "--llm-max-retries",
+        str(CHUNKER_LLM_MAX_RETRIES),
         "--llm-max-output-tokens",
         str(CHUNKER_LLM_MAX_OUTPUT_TOKENS),
         "--atomizer-overlap-lines",
@@ -372,13 +385,154 @@ def user_friendly_chunker_progress(job_id: str, line: str, memory: Dict[str, Any
     set_stage(job_id, stage, progress, str(message))
 
 
+
+_TRANSIENT_FAILURE_MARKERS = (
+    "http 408",
+    "http 425",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "connecterror",
+    "connection refused",
+    "connection reset",
+    "remote disconnected",
+    "remotedisconnected",
+    "temporarily unavailable",
+    "timed out",
+    "timeouterror",
+    "llm_gateway_queue_full",
+    "upstream llm transport error",
+    "upstream llm timeout",
+)
+
+
+def is_transient_chunker_error(exc: BaseException | str) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _TRANSIENT_FAILURE_MARKERS)
+
+
+def _schedule_transient_requeue(job_id: str, delay: float) -> None:
+    """Re-enter the semantic executor after a delay without occupying a worker.
+
+    Status remains ``queued`` during the delay, so Book2SFT keeps polling the
+    same downstream job instead of turning a recoverable LLM outage into a
+    terminal parent failure. ``ThreadPoolExecutor.submit`` places the work after
+    jobs already waiting at the time the timer fires.
+    """
+    def submit_later() -> None:
+        try:
+            p = paths_for(job_id)
+            if (p["root"] / "cancel.requested").exists():
+                write_status(
+                    job_id,
+                    status="cancelled",
+                    stage="cancelled",
+                    message="Cancellation acknowledged while waiting to retry",
+                    completed_at=utc_now(),
+                )
+                emit_event(
+                    job_id, level="info", stage="cancelled",
+                    message="Cancellation acknowledged while waiting to retry",
+                )
+                return
+            status = read_status(job_id)
+            if status.get("status") != "queued" or status.get("stage") != "retry_wait":
+                return
+            write_status(
+                job_id,
+                stage="queued",
+                message=(
+                    f"Retry {status.get('transient_requeues', 0)}/"
+                    f"{CHUNKER_TRANSIENT_MAX_REQUEUES} re-entered the semantic queue"
+                ),
+            )
+            emit_event(
+                job_id,
+                level="info",
+                stage="queued",
+                message="Transient failure retry placed at the end of the semantic queue",
+            )
+            _submit_job(job_id, read_status(job_id))
+        except Exception as exc:
+            # Never silently strand a job if the delayed enqueue itself fails.
+            try:
+                fail_job(
+                    job_id,
+                    "retry_wait",
+                    "CHUNKER_REQUEUE_FAILED",
+                    "Could not requeue semantic chunking",
+                    details=f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:
+                pass
+
+    timer = threading.Timer(delay, submit_later)
+    timer.daemon = True
+    timer.start()
+
+
+def requeue_transient_failure(job_id: str, exc: BaseException) -> bool:
+    """Return True when a transient Chunker failure was converted to requeue."""
+    if CHUNKER_TRANSIENT_MAX_REQUEUES <= 0 or not is_transient_chunker_error(exc):
+        return False
+    status = read_status(job_id)
+    used = int(status.get("transient_requeues") or 0)
+    if used >= CHUNKER_TRANSIENT_MAX_REQUEUES:
+        return False
+
+    retry_number = used + 1
+    # Exponential backoff prevents a vLLM outage from becoming a retry storm.
+    delay = min(
+        CHUNKER_TRANSIENT_REQUEUE_MAX_SEC,
+        CHUNKER_TRANSIENT_REQUEUE_BASE_SEC * (2 ** used),
+    )
+    # Desynchronize many books that observed the same short vLLM outage.
+    delay *= random.uniform(0.8, 1.2)
+    details = str(exc)[-12000:]
+    write_status(
+        job_id,
+        status="queued",
+        stage="retry_wait",
+        # Do not publish 100% while the same downstream job is still recoverable.
+        progress=min(99, int(status.get("progress") or 0)),
+        message=(
+            f"Transient LLM failure; retry {retry_number}/"
+            f"{CHUNKER_TRANSIENT_MAX_REQUEUES} will return to the queue in {delay:.0f}s"
+        ),
+        error=None,
+        completed_at=None,
+        transient_requeues=retry_number,
+        transient_retry_delay_sec=delay,
+        last_transient_error=details,
+    )
+    emit_event(
+        job_id,
+        level="warning",
+        stage="retry_wait",
+        progress=min(99, int(status.get("progress") or 0)),
+        code="CHUNKER_TRANSIENT_REQUEUED",
+        message=(
+            f"Transient LLM/network failure; requeueing semantic chunking "
+            f"({retry_number}/{CHUNKER_TRANSIENT_MAX_REQUEUES})"
+        ),
+    )
+    _schedule_transient_requeue(job_id, delay)
+    return True
+
 def run_chunker(job_id: str, input_folder: Path, output_root: Path) -> Path:
     p = paths_for(job_id)
     output_root.mkdir(parents=True, exist_ok=True)
     cmd = chunker_command(input_folder, output_root)
     progress_memory: Dict[str, Any] = {}
 
-    with p["chunker_log"].open("w", encoding="utf-8") as logf:
+    retry_count = int(read_status(job_id).get("transient_requeues") or 0)
+    log_mode = "a" if retry_count else "w"
+    with p["chunker_log"].open(log_mode, encoding="utf-8") as logf:
+        if retry_count:
+            logf.write(f"\n[TRANSIENT_JOB_RETRY] requeue={retry_count}/{CHUNKER_TRANSIENT_MAX_REQUEUES}\n")
+            logf.flush()
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -435,7 +589,14 @@ def run_job(job_id: str) -> None:
     p = paths_for(job_id)
     try:
         check_cancel(p['root'])
-        write_status(job_id, status="processing", started_at=utc_now(), error=None)
+        existing = read_status(job_id)
+        write_status(
+            job_id,
+            status="processing",
+            started_at=existing.get("started_at") or utc_now(),
+            error=None,
+            completed_at=None,
+        )
 
         input_type = read_status(job_id).get("input_type", "pdf")
         if input_type == "ocr_json":
@@ -537,6 +698,11 @@ def run_job(job_id: str) -> None:
     except Exception as exc:
         status = read_status(job_id)
         stage = str(status.get("stage") or "unknown")
+        # Only semantic/LLM transport failures are automatically requeued. OCR,
+        # malformed input, context/validation errors and other deterministic
+        # failures remain terminal and visible to the operator.
+        if stage not in {"ocr", "normalizing"} and requeue_transient_failure(job_id, exc):
+            return
         if stage == "ocr":
             code = "OCR_FAILED"
             user_message = "OCR processing failed"
@@ -726,6 +892,7 @@ async def _create_job(
         "updated_at": utc_now(),
         "error": None,
         "result": None,
+        "transient_requeues": 0,
     }
     atomic_write_json(p["status"], initial)
     emit_event(jid, level="info", stage="queued", progress=0, message=initial["message"])
@@ -771,7 +938,16 @@ def cancel_job(job_id: str, request: Request):
     if not paths_for(job_id)['status'].exists():
         return {'job_id': job_id, 'status': 'cancelled'}
     status = read_status(job_id)
-    if status['status'] not in TERMINAL:
+    if status.get('status') == 'queued' and status.get('stage') == 'retry_wait':
+        # No worker owns this job while it waits for delayed requeue, so cancel
+        # can be acknowledged immediately instead of waiting for the timer.
+        status = write_status(
+            job_id, status='cancelled', stage='cancelled',
+            message='Cancellation acknowledged while waiting to retry',
+            completed_at=utc_now(),
+        )
+        emit_event(job_id, level='info', stage='cancelled', message='Cancellation acknowledged while waiting to retry')
+    elif status['status'] not in TERMINAL:
         status = write_status(job_id, status='cancel_requested', message='Waiting for the active stage to exit')
     return status
 

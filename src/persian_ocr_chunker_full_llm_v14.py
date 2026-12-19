@@ -62,6 +62,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -346,6 +347,8 @@ class LLMConfig:
     api_key: Optional[str] = None
     timeout_sec: int = 180
     max_retries: int = 1
+    retry_base_sec: float = 0.75
+    retry_max_sec: float = 8.0
     temperature: float = 0.0
     max_output_tokens: int = 1024
     response_format_json: bool = False
@@ -1616,7 +1619,10 @@ def models_url_from_chat_url(chat_url: str) -> str:
 
 
 def discover_model_for_endpoint(chat_url: str, api_key: Optional[str], timeout: int = 10) -> Optional[str]:
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "X-LLM-Client": "chunker",
+    }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(models_url_from_chat_url(chat_url), headers=headers, method="GET")
@@ -1683,7 +1689,10 @@ def call_llm_json(prompt: str, payload: Dict[str, Any], cfg: LLMConfig, max_outp
             except Exception as e:
                 log(f"[LLM_CACHE_READ_ERROR] {cache_path} {e}")
 
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "X-LLM-Client": "chunker",
+    }
     if cfg.api_key:
         headers["Authorization"] = f"Bearer {cfg.api_key}"
 
@@ -1727,18 +1736,40 @@ def call_llm_json(prompt: str, payload: Dict[str, Any], cfg: LLMConfig, max_outp
                     log(f"[LLM_CACHE_WRITE_ERROR] {cache_path} {e}")
             return obj
         except Exception as e:
-            # Include HTTP status/body prefix when vLLM rejects the request; this
-            # makes 400 errors diagnosable without storing huge prompts.
+            retryable = True
+            retry_after: Optional[float] = None
+            # Include HTTP status/body prefix when vLLM rejects the request.
+            # 4xx request/validation errors are deterministic and should not be
+            # amplified by retries; transport/overload responses are transient.
             if isinstance(e, urllib.error.HTTPError):
                 try:
                     err_body = e.read().decode("utf-8", errors="replace")[:800]
                 except Exception:
                     err_body = ""
                 last_error = RuntimeError(f"HTTP {e.code} {e.reason}: {err_body}")
+                retryable = e.code in {408, 425, 429, 500, 502, 503, 504}
+                try:
+                    raw = e.headers.get("Retry-After") if e.headers else None
+                    retry_after = float(raw) if raw is not None else None
+                except (TypeError, ValueError):
+                    retry_after = None
+            elif isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, OSError)):
+                last_error = e
+                retryable = True
             else:
                 last_error = e
-            # Tiny backoff. We still rotate to the next endpoint on the next attempt.
-            time.sleep(min(0.5 * (attempt + 1), 3.0))
+                retryable = False
+
+            if not retryable or attempt >= attempts - 1:
+                break
+            delay = retry_after
+            if delay is None:
+                delay = min(cfg.retry_max_sec, cfg.retry_base_sec * (2 ** attempt))
+                delay *= random.uniform(0.8, 1.2)
+            else:
+                delay = max(0.0, min(delay, cfg.retry_max_sec))
+            log(f"[LLM_TRANSIENT_RETRY] attempt={attempt + 1}/{attempts} delay={delay:.2f}s error={last_error}")
+            time.sleep(delay)
     tried_short = ",".join(dict.fromkeys(tried))
     raise RuntimeError(f"LLM call failed after {attempts} pooled attempt(s); endpoints={tried_short}; last_error={last_error}")
 
@@ -5974,7 +6005,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--llm-model", default=os.getenv("CHUNKER_LLM_MODEL") or os.getenv("VLLM_MODEL_NAME") or "auto", help="Model name, or auto to discover /v1/models per endpoint.")
     p.add_argument("--llm-api-key", default=os.getenv("CHUNKER_LLM_API_KEY") or os.getenv("VLLM_API_KEY"))
     p.add_argument("--llm-timeout", type=int, default=int(os.getenv("CHUNKER_LLM_TIMEOUT", "240")))
-    p.add_argument("--llm-max-retries", type=int, default=1)
+    p.add_argument("--llm-max-retries", type=int, default=int(os.getenv("CHUNKER_LLM_MAX_RETRIES", "3")))
+    p.add_argument("--llm-retry-base-sec", type=float, default=float(os.getenv("CHUNKER_LLM_RETRY_BASE_SEC", "0.75")))
+    p.add_argument("--llm-retry-max-sec", type=float, default=float(os.getenv("CHUNKER_LLM_RETRY_MAX_SEC", "8")))
     p.add_argument("--llm-max-output-tokens", type=int, default=1024, help="سقف خروجی هر LLM call. برای vLLMهایی با context محدود بالا نگذار؛ مقدار زیاد باعث HTTP 400 می‌شود.")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--response-format-json", action="store_true")
@@ -6298,7 +6331,9 @@ def main() -> int:
         model=args.llm_model,
         api_key=args.llm_api_key,
         timeout_sec=args.llm_timeout,
-        max_retries=args.llm_max_retries,
+        max_retries=max(1, args.llm_max_retries),
+        retry_base_sec=max(0.05, args.llm_retry_base_sec),
+        retry_max_sec=max(max(0.05, args.llm_retry_base_sec), args.llm_retry_max_sec),
         temperature=args.temperature,
         max_output_tokens=args.llm_max_output_tokens,
         response_format_json=args.response_format_json,
