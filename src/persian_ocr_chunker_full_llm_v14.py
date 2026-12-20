@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -75,7 +76,7 @@ from dataclasses import dataclass, asdict, field
 from datetime import timedelta
 from pathlib import Path
 from statistics import median
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 # -----------------------------------------------------------------------------
@@ -1184,6 +1185,8 @@ def llm_book_plan(profile: BookProfile, lines: List[LineRef], cfg: LLMConfig, ar
                 write_json(out_path, {"payload": payload, "book_plan": obj})
             log(f"[BOOK_PLAN_LLM_DONE] shape={obj.get('book_shape')} conf={obj.get('confidence')} samples={len(payload['samples'])}")
             return obj
+        except (LLMTransientError, LLMRequestError):
+            raise
         except Exception as e:
             last_error = e
             log(f"[BOOK_PLAN_LLM_RETRY] attempt={attempt_i}/{len(candidates)} failed={e}")
@@ -1650,128 +1653,215 @@ def discover_models_for_endpoints(urls: List[str], api_key: Optional[str], timeo
             log(f"[LLM_MODEL_DISCOVERY_ERROR] {u} {e}")
     return out
 
-def call_llm_json(prompt: str, payload: Dict[str, Any], cfg: LLMConfig, max_output_tokens: Optional[int] = None) -> Dict[str, Any]:
-    """Call one endpoint from the pool; on refusal/timeout/JSON error, try another.
+class LLMTransientError(RuntimeError):
+    """Transport/overload failure: never change semantic input to recover."""
 
-    Optimizations that do not change semantic logic:
-    - endpoint round-robin is thread-safe;
-    - max_retries is per endpoint, not global;
-    - optional disk cache makes resume/re-runs cheap for identical prompts;
-    - HTTP error body prefixes are included for diagnosability.
-    """
-    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    effective_max_tokens = int(max_output_tokens or cfg.max_output_tokens)
-    messages = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": payload_json},
-    ]
 
-    cache_path: Optional[Path] = None
-    if cfg.cache_enabled and cfg.cache_dir:
-        cache_material = json.dumps({
-            "prompt": prompt,
-            "payload": payload,
-            "model": cfg.model,
-            "models_by_url": cfg.models_by_url,
-            "temperature": cfg.temperature,
-            "max_tokens": effective_max_tokens,
-            "response_format_json": cfg.response_format_json,
-        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        key = hashlib.sha1(cache_material.encode("utf-8")).hexdigest()
-        cache_path = cfg.cache_dir / key[:2] / f"{key}.json"
-        if cache_path.exists():
+class LLMRequestError(RuntimeError):
+    """Permanent request/configuration error."""
+
+
+class LLMContextError(RuntimeError):
+    """Request exceeds an explicit upstream size limit."""
+
+
+class LLMOutputError(ValueError):
+    """A response arrived but could not satisfy the output contract."""
+
+
+def _cache_file(cfg, namespace, material):
+    if not cfg.cache_enabled or not cfg.cache_dir:
+        return None
+    key = hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":")).encode("utf-8")).hexdigest()
+    return cfg.cache_dir / namespace / key[:2] / (key + ".json")
+
+
+def _cache_read(cfg, path):
+    if path is not None and path.is_file():
+        try:
+            with cfg._cache_lock:
+                return load_json(path)
+        except Exception as exc:
+            log(f"[LLM_CACHE_READ_ERROR] {path.name} {type(exc).__name__}")
+    return None
+
+
+def _cache_write(cfg, path, value):
+    if path is None:
+        return
+    try:
+        # Unique temporary name also protects concurrent processes.
+        import tempfile
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with cfg._cache_lock:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                    dir=path.parent, delete=False) as f:
+                tmp = Path(f.name)
+                try:
+                    json.dump(value, f, ensure_ascii=False, separators=(",", ":"))
+                    f.flush()
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
             try:
-                with cfg._cache_lock:
-                    cached = load_json(cache_path)
-                if isinstance(cached, dict) and isinstance(cached.get("result"), dict):
-                    log(f"[LLM_CACHE_HIT] {key[:10]}")
-                    return cached["result"]
-            except Exception as e:
-                log(f"[LLM_CACHE_READ_ERROR] {cache_path} {e}")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+    except Exception as exc:
+        log(f"[LLM_CACHE_WRITE_ERROR] {path.name} {type(exc).__name__}")
 
-    headers = {
-        "Content-Type": "application/json",
-        "X-LLM-Client": "chunker",
-    }
+
+def _model_identity(cfg):
+    return {"model": cfg.model, "models_by_url": cfg.models_by_url,
+            "urls": cfg.endpoint_urls(), "temperature": cfg.temperature,
+            "response_format_json": cfg.response_format_json}
+
+
+def call_llm_json(prompt: str, payload: Dict[str, Any], cfg: LLMConfig,
+                  max_output_tokens: Optional[int] = None,
+                  validate: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+    """Cache only validated responses. Correct invalid output at the same input
+    size, while transport retries rotate endpoints without shrinking the input.
+    Valid corrected output is cached under the original request identity.
+    """
+    effective_max_tokens = int(max_output_tokens or cfg.max_output_tokens)
+    material = {"prompt": prompt, "payload": payload, "max_tokens": effective_max_tokens,
+                "model_identity": _model_identity(cfg), "validated": validate is not None,
+                "contract_version": 2}
+    path = _cache_file(cfg, "responses-v2", material)
+    cached = _cache_read(cfg, path)
+    # Safely migrate old per-request cache entries ONLY through the current
+    # semantic validator. Old malformed or incomplete answers are not trusted.
+    if cached is None and validate is not None and cfg.cache_enabled and cfg.cache_dir:
+        legacy_material = {"prompt": prompt, "payload": payload, "model": cfg.model,
+            "models_by_url": cfg.models_by_url, "temperature": cfg.temperature,
+            "max_tokens": effective_max_tokens, "response_format_json": cfg.response_format_json}
+        old_key = hashlib.sha1(json.dumps(legacy_material, ensure_ascii=False, sort_keys=True,
+                                          separators=(",", ":")).encode("utf-8")).hexdigest()
+        cached = _cache_read(cfg, cfg.cache_dir / old_key[:2] / (old_key + ".json"))
+
+    def checked(obj):
+        if not isinstance(obj, dict):
+            raise LLMOutputError("expected a JSON object")
+        if validate is not None:
+            try:
+                validate(obj)
+            except (ValueError, TypeError, KeyError) as exc:
+                raise LLMOutputError(str(exc)) from exc
+
+    if isinstance(cached, dict) and "result" in cached:
+        try:
+            checked(cached["result"])
+            if not path.is_file():
+                _cache_write(cfg, path, cached)
+            log(f"[LLM_CACHE_HIT] {path.stem[:10]}")
+            return cached["result"]
+        except LLMOutputError as exc:
+            log(f"[LLM_CACHE_INVALID] {path.stem[:10]} {exc}")
+
+    # One explicit correction attempt. The feedback contains only validator
+    # diagnostics, not the rejected model response or source text.
+    feedback = None
+    for semantic_attempt in range(2):
+        actual_payload = dict(payload)
+        if feedback:
+            actual_payload["validation_feedback"] = (
+                "Your previous response was rejected. Correct the JSON using "
+                "only IDs from this input. " + feedback[:600]
+            )
+        try:
+            obj = _request_llm_json(prompt, actual_payload, cfg, effective_max_tokens)
+            checked(obj)
+            _cache_write(cfg, path, {"result": obj})
+            return obj
+        except LLMOutputError as exc:
+            feedback = str(exc)
+            log(f"[LLM_OUTPUT_REJECTED] attempt={semantic_attempt + 1}/2 error={feedback}")
+            if semantic_attempt == 1:
+                raise
+
+
+def _request_llm_json(prompt, payload, cfg, max_tokens):
+    messages = [{"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False,
+                                                       separators=(",", ":"))}]
+    headers = {"Content-Type": "application/json", "X-LLM-Client": "chunker"}
     if cfg.api_key:
         headers["Authorization"] = f"Bearer {cfg.api_key}"
-
     urls = cfg.endpoint_urls()
-    attempts = max(1, cfg.max_retries) * max(1, len(urls))
-    last_error: Optional[Exception] = None
-    tried: List[str] = []
-    # Reserve a stable local starting point. This guarantees each call cycles
-    # through the whole endpoint pool even when many threads share cfg.
+    attempts = max(1, cfg.max_retries) * len(urls)
     with cfg._rr_lock:
-        start_index = cfg._rr_index % max(1, len(urls))
+        start_index = cfg._rr_index % len(urls)
         cfg._rr_index += 1
+    last_error = None
     for attempt in range(attempts):
         endpoint = urls[(start_index + attempt) % len(urls)]
-        tried.append(endpoint)
-        model = cfg.model_for_url(endpoint)
-        body: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": cfg.temperature,
-            "max_tokens": effective_max_tokens,
-        }
+        body = {"model": cfg.model_for_url(endpoint), "messages": messages,
+                "temperature": cfg.temperature, "max_tokens": max_tokens}
         if cfg.response_format_json:
             body["response_format"] = {"type": "json_object"}
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        retry_after = None
         try:
-            req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+            req = urllib.request.Request(endpoint, data=json.dumps(body, ensure_ascii=False).encode(),
+                                         headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=cfg.timeout_sec) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
-            content = raw["choices"][0]["message"]["content"]
-            obj = extract_json_object(content)
-            if cache_path is not None:
+            choice = raw["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise LLMOutputError("response truncated (finish_reason=length); return compact JSON")
+            return extract_json_object(choice["message"]["content"])
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:800]
+            except Exception:
+                detail = ""
+            # Do not log arbitrary upstream response bodies (can contain source
+            # text). A context limit is the only 400 eligible for adaptive split.
+            message = f"HTTP {exc.code} {exc.reason}"
+            if exc.code in {408, 425, 429, 500, 502, 503, 504}:
+                last_error = message
                 try:
-                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = cache_path.with_suffix(".tmp")
-                    with cfg._cache_lock:
-                        with tmp.open("w", encoding="utf-8") as f:
-                            json.dump({"result": obj}, f, ensure_ascii=False, separators=(",", ":"))
-                        os.replace(tmp, cache_path)
-                except Exception as e:
-                    log(f"[LLM_CACHE_WRITE_ERROR] {cache_path} {e}")
-            return obj
-        except Exception as e:
-            retryable = True
-            retry_after: Optional[float] = None
-            # Include HTTP status/body prefix when vLLM rejects the request.
-            # 4xx request/validation errors are deterministic and should not be
-            # amplified by retries; transport/overload responses are transient.
-            if isinstance(e, urllib.error.HTTPError):
-                try:
-                    err_body = e.read().decode("utf-8", errors="replace")[:800]
-                except Exception:
-                    err_body = ""
-                last_error = RuntimeError(f"HTTP {e.code} {e.reason}: {err_body}")
-                retryable = e.code in {408, 425, 429, 500, 502, 503, 504}
-                try:
-                    raw = e.headers.get("Retry-After") if e.headers else None
-                    retry_after = float(raw) if raw is not None else None
-                except (TypeError, ValueError):
-                    retry_after = None
-            elif isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, OSError)):
-                last_error = e
-                retryable = True
+                    retry_after = float(exc.headers.get("Retry-After", ""))
+                except (TypeError, ValueError, AttributeError):
+                    pass
+                # A gateway-open circuit explicitly asks callers to requeue.
+                if exc.code == 503 and "llm_gateway_circuit_open" in detail:
+                    raise LLMTransientError(f"LLM_TRANSIENT_FAILURE {message} circuit_open") from exc
+            elif exc.code == 413 or (exc.code == 400 and any(x in detail.lower() for x in
+                    ("context length", "context_length", "maximum context", "max_model_len",
+                     "maximum sequence length", "too many tokens", "input is too long"))):
+                raise LLMContextError(message + " context limit") from exc
             else:
-                last_error = e
-                retryable = False
-
-            if not retryable or attempt >= attempts - 1:
-                break
-            delay = retry_after
-            if delay is None:
-                delay = min(cfg.retry_max_sec, cfg.retry_base_sec * (2 ** attempt))
-                delay *= random.uniform(0.8, 1.2)
-            else:
-                delay = max(0.0, min(delay, cfg.retry_max_sec))
+                raise LLMRequestError(message) from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as exc:
+            last_error = type(exc).__name__
+        except LLMOutputError:
+            raise
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise LLMOutputError("invalid or missing JSON completion") from exc
+        if attempt + 1 < attempts:
+            delay = min(cfg.retry_max_sec, cfg.retry_base_sec * (2 ** attempt))
+            delay = delay * random.uniform(0.8, 1.2) if retry_after is None else max(0, min(retry_after, cfg.retry_max_sec))
             log(f"[LLM_TRANSIENT_RETRY] attempt={attempt + 1}/{attempts} delay={delay:.2f}s error={last_error}")
             time.sleep(delay)
-    tried_short = ",".join(dict.fromkeys(tried))
-    raise RuntimeError(f"LLM call failed after {attempts} pooled attempt(s); endpoints={tried_short}; last_error={last_error}")
+    raise LLMTransientError(f"LLM_TRANSIENT_FAILURE after {attempts} pooled attempt(s): {last_error}")
+
+
+def _window_checkpoint(cfg, stage, prompt, candidate, profile, args, book_plan, core_start, core_end, policy=None, shape=None):
+    """Use only the identical input and semantic configuration on resume."""
+    if not cfg.cache_enabled or not cfg.cache_dir:
+        return None
+    options = {k: v for k, v in vars(args).items()
+               if k.startswith(("planner_", "atomizer_")) or k in {"preset", "strict_llm"}}
+    return _cache_file(cfg, "windows-v2", {
+        "stage": stage, "prompt": prompt, "candidate": [asdict(x) for x in candidate],
+        "profile": asdict(profile), "policy": asdict(policy) if policy else None,
+        "options": options, "book_plan": book_plan, "shape": shape, "core": [core_start, core_end],
+        "model": _model_identity(cfg), "max_tokens": cfg.max_output_tokens,
+        "version": 2,
+    })
+
 
 # -----------------------------------------------------------------------------
 # Atomic unit construction
@@ -2410,6 +2500,8 @@ def llm_atomize(
 
     def _units_from_plan_for_candidate(candidate: List[LineRef], plan: Dict[str, Any], is_final_window: bool, source: str) -> Tuple[List[AtomicUnit], List[LineRef], Dict[str, Any]]:
         ranges, carry_start = validate_atomizer_plan(plan, candidate)
+        if not ranges:
+            raise ValueError(f"atomizer returned no valid ranges for {candidate[0].lid}-{candidate[-1].lid}")
         id_to_pos = {ln.lid: i for i, ln in enumerate(candidate)}
         if carry_start:
             if is_final_window:
@@ -2455,7 +2547,10 @@ def llm_atomize(
             log(f"[ATOMIZER_LLM_CALL] {label} attempt={attempt_i}/{len(variants)} depth={depth} lines={candidate[0].lid}-{candidate[-1].lid} n={len(candidate)} text_limit={text_limit} out_tokens={out_tokens} chars={len(prompt_json)} est_tok={estimate_tokens(prompt_json)}")
             t0 = time.time()
             try:
-                plan = call_llm_json(ATOMIZER_PROMPT, payload, cfg, max_output_tokens=out_tokens)
+                def validate_plan(obj):
+                    _units_from_plan_for_candidate(candidate, obj, is_final_window, source="llm")
+                plan = call_llm_json(ATOMIZER_PROMPT, payload, cfg, max_output_tokens=out_tokens,
+                                     validate=validate_plan)
                 units, new_carry, meta2 = _units_from_plan_for_candidate(candidate, plan, is_final_window, source="llm")
                 if not units and not new_carry:
                     raise ValueError("atomizer returned no valid units")
@@ -2463,7 +2558,12 @@ def llm_atomize(
                 meta = {"mode": "llm", "attempt": attempt_i, "text_limit": text_limit, "out_tokens": out_tokens, "depth": depth, "plan": plan, "llm_sec": round(dt, 2), **meta2}
                 log(f"[ATOMIZER_LLM_DONE] {label} depth={depth} llm={dt:.1f}s units={len(units)} carry={len(new_carry)}")
                 return units, new_carry, meta
-            except Exception as e:
+            except (LLMTransientError, LLMRequestError):
+                raise
+            except LLMOutputError as e:
+                last_error = e
+                break  # shrink only for context errors, not an invalid response
+            except LLMContextError as e:
                 last_error = e
                 log(f"[ATOMIZER_LLM_RETRY] {label} attempt={attempt_i}/{len(variants)} depth={depth} failed={e}")
                 continue
@@ -2493,6 +2593,8 @@ def llm_atomize(
             return left_units + right_units, [], {"mode": "llm_split", "depth": depth, "left": left_meta.get("mode"), "right": right_meta.get("mode")}
 
         if strict:
+            if isinstance(last_error, LLMOutputError):
+                raise LLMOutputError(f"LLM_SEMANTIC_RETRY_EXHAUSTED atomizer {label}: {last_error}")
             raise RuntimeError(f"STRICT_ATOMIZER_LLM_FAILED_NO_FALLBACK {label}: {last_error}")
         log(f"[ATOMIZER_LLM_FALLBACK_RULE] {label} reason={last_error}")
         return rule_atomize(candidate, profile, semantic_shape), [], {"mode": "rule_fallback", "error": str(last_error)}
@@ -2519,10 +2621,31 @@ def llm_atomize(
         debug_rows: List[Dict[str, Any]] = []
         errors: List[Tuple[int, Exception]] = []
 
+        outage = threading.Event()
+        fatal_errors = []
+
         def _run_atom_job(job):
             bi, core_start, core_end, candidate = job
             label = f"pwin={bi+1}/{len(jobs)}"
-            units, rem, meta = _atomize_candidate_adaptive(candidate, True, label, 0)
+            checkpoint = _window_checkpoint(cfg, "atomizer", ATOMIZER_PROMPT, candidate,
+                                            profile, args, book_plan, core_start, core_end, shape=semantic_shape)
+            saved = _cache_read(cfg, checkpoint)
+            if isinstance(saved, dict) and isinstance(saved.get("cuts"), list):
+                cuts_saved = saved["cuts"]
+                if all(isinstance(x, list) and len(x) == 5 and isinstance(x[0], int)
+                       and core_start <= x[0] <= core_end and isinstance(x[1], str)
+                       and (x[2] is None or isinstance(x[2], str)) and isinstance(x[3], (int, float))
+                       and isinstance(x[4], str) for x in cuts_saved):
+                    log(f"[ATOMIZER_WINDOW_RESUMED] {label}")
+                    return bi, core_start, core_end, candidate, cuts_saved, {"mode": "checkpoint"}
+            if outage.is_set():
+                raise fatal_errors[0]
+            try:
+                units, rem, meta = _atomize_candidate_adaptive(candidate, True, label, 0)
+            except (LLMTransientError, LLMRequestError) as exc:
+                fatal_errors.append(exc)
+                outage.set()
+                raise
             if rem:
                 raise RuntimeError(f"parallel atomizer returned carry in final window: {label}")
             local = []
@@ -2535,6 +2658,7 @@ def llm_atomize(
                 end_pos = lid_to_pos[end_lid]
                 if core_start <= end_pos <= core_end:
                     local.append((end_pos, u.unit_type, u.title, u.confidence, u.source))
+            _cache_write(cfg, checkpoint, {"cuts": local})
             return bi, core_start, core_end, candidate, local, meta
 
         with ThreadPoolExecutor(max_workers=min(llm_concurrency, len(jobs))) as ex:
@@ -2558,6 +2682,8 @@ def llm_atomize(
 
         if errors:
             errors.sort(key=lambda x: x[0])
+            if fatal_errors:
+                raise fatal_errors[0]
             raise RuntimeError("PARALLEL_ATOMIZER_FAILED " + "; ".join(f"batch={i+1}:{e}" for i, e in errors[:5]))
 
         # Always close the final source span. Other cuts come only from LLM.
@@ -3516,6 +3642,41 @@ def build_groups_from_ranges_with_gap_fill(
     return groups
 
 
+def normalize_final_planner_plan(plan, candidate, is_final):
+    """Terminal boundary is structural, not a semantic choice. Preserve valid
+    interior cuts, reject unknown/reversed/duplicate IDs, close only final windows.
+    Legacy explicit ranges still go through strict contiguous range validation.
+    """
+    plan = dict(plan)
+    if is_final:
+        plan["carry_start"] = None
+    carry = plan.get("carry_start")
+    ids = [u.uid for u in candidate]
+    if carry is not None and (not isinstance(carry, str) or carry not in ids):
+        raise ValueError("invalid carry_start; use an input uid or null")
+    for key in ("end_uids", "chunk_end_uids", "chunk_ends", "boundaries", "ends"):
+        if key not in plan:
+            continue
+        ends = plan[key]
+        if not isinstance(ends, list) or not ends or any(not isinstance(x, str) for x in ends):
+            raise ValueError("end_uids must be a nonempty list of input UID strings")
+        ends = [x.strip() for x in ends]
+        positions = {uid: i for i, uid in enumerate(ids)}
+        if any(x not in positions for x in ends):
+            raise ValueError("end_uids contains an unknown UID")
+        indices = [positions[x] for x in ends]
+        if any(a >= b for a, b in zip(indices, indices[1:])):
+            raise ValueError("end_uids must be strictly increasing")
+        if is_final and ends[-1] != ids[-1]:
+            log(f"[PLANNER_FINAL_BOUNDARY_CLOSED] {ids[-1]}")
+            ends.append(ids[-1])
+        if carry and indices[-1] >= positions[carry]:
+            raise ValueError("end_uids reaches into carry_start")
+        plan["end_uids"] = ends
+        break
+    return plan
+
+
 def llm_plan_chunks(
     units: List[AtomicUnit],
     profile: BookProfile,
@@ -3659,50 +3820,51 @@ def llm_plan_chunks(
             log(f"[PLANNER_LLM_CALL] {job_label} attempt={attempt_i}/{len(variants)} depth={depth} units={candidate[0].uid}-{candidate[-1].uid} n={len(candidate)} text_limit={text_limit} out_tokens={out_tokens} chars={len(prompt_json)} est_tok={estimate_tokens(prompt_json)}")
             t0 = time.time()
             try:
-                plan = call_llm_json(PLANNER_PROMPT, payload, cfg, max_output_tokens=out_tokens)
-                if is_final_batch and isinstance(plan, dict) and plan.get("carry_start"):
-                    plan = dict(plan)
-                    plan["model_carry_start_ignored"] = plan.get("carry_start")
-                    plan["carry_start"] = None
-                ranges, carry_start = validate_planner_plan(plan, candidate)
-                if not ranges:
-                    raise ValueError("planner returned no valid chunk ranges")
-                id_to_pos = {u.uid: i for i, u in enumerate(candidate)}
-                if carry_start:
-                    if is_final_batch:
-                        # Final means final. In non-strict mode any uncovered
-                        # tail is deterministically filled below; in strict
-                        # mode completeness validation triggers a retry.
-                        commit_stop = len(candidate) - 1
-                        new_carry = []
-                    else:
-                        cpos = id_to_pos[carry_start]
-                        commit_stop = max(-1, cpos - 1)
-                        new_carry = candidate[cpos:]
-                else:
-                    commit_stop = len(candidate) - 1
-                    new_carry = []
-                new_groups: List[List[AtomicUnit]] = []
-                if commit_stop >= 0:
+                def interpret(raw):
+                    plan = normalize_final_planner_plan(raw, candidate, is_final_batch)
+                    ranges, carry_start = validate_planner_plan(plan, candidate)
+                    if not ranges:
+                        raise ValueError("planner returned no valid chunk ranges")
+                    id_to_pos = {u.uid: i for i, u in enumerate(candidate)}
+                    commit_stop = id_to_pos[carry_start] - 1 if carry_start else len(candidate) - 1
+                    new_carry = candidate[commit_stop + 1:]
                     new_groups = _groups_from_llm_ranges(ranges, candidate, commit_stop, job_label)
+                    return plan, new_groups, new_carry
+                plan = call_llm_json(PLANNER_PROMPT, payload, cfg, max_output_tokens=out_tokens,
+                                     validate=interpret)
+                plan, new_groups, new_carry = interpret(plan)
                 dt = time.time() - t0
                 meta = {"mode": "llm", "attempt": attempt_i, "text_limit": text_limit, "out_tokens": out_tokens, "depth": depth, "plan": plan, "llm_sec": round(dt, 2)}
                 log(f"[PLANNER_LLM_DONE] {job_label} depth={depth} llm={dt:.1f}s groups={len(new_groups)} carry={len(new_carry)}")
                 return new_groups, new_carry, meta
+            except (LLMTransientError, LLMRequestError):
+                raise
+            except LLMOutputError as e:
+                last_error = e
+                break
             except (NameError, UnboundLocalError) as e:
                 log(
                     f"[PLANNER_CODE_ERROR] {job_label} depth={depth} "
                     f"type={type(e).__name__} error={e}"
                 )
                 raise
-            except Exception as e:
+            except LLMContextError as e:
                 last_error = e
                 log(f"[PLANNER_LLM_RETRY] {job_label} attempt={attempt_i}/{len(variants)} depth={depth} failed={e}")
                 continue
 
         # If every reduced request failed, split the candidate and plan both
         # halves with LLM. This is not rule fallback; it is request-size fallback.
+        if len(candidate) == 1 and isinstance(last_error, LLMOutputError):
+            singleton = _groups_from_llm_ranges([(0, 0, None, None, "singleton")],
+                                               candidate, 0, job_label)
+            log(f"[PLANNER_SINGLETON_CLOSURE] {job_label} uid={candidate[0].uid}")
+            return singleton, [], {"mode": "singleton_closure", "depth": depth}
         max_depth = int(getattr(args, "planner_adaptive_split_depth", 4))
+        # Invalid semantic output may require splitting the last tiny window.
+        # Hard bound at six levels (default 28 units + overlap); no transport split.
+        if isinstance(last_error, LLMOutputError):
+            max_depth = max(max_depth, 6)
         if len(candidate) > 1 and depth < max_depth:
             mid = max(1, len(candidate) // 2)
             left = candidate[:mid]
@@ -3723,6 +3885,8 @@ def llm_plan_chunks(
                     raise RuntimeError(f"planner carry remained after adaptive split for {job_label}")
             return left_groups + right_groups, [], {"mode": "llm_split", "depth": depth, "left": left_meta.get("mode"), "right": right_meta.get("mode")}
 
+        if isinstance(last_error, LLMOutputError):
+            raise LLMOutputError(f"LLM_SEMANTIC_RETRY_EXHAUSTED planner {job_label}: {last_error}")
         raise RuntimeError(f"STRICT_PLANNER_LLM_FAILED_NO_FALLBACK {job_label}: {last_error}")
 
     llm_concurrency = max(1, int(getattr(args, "llm_concurrency", 1) or 1))
@@ -3747,10 +3911,28 @@ def llm_plan_chunks(
         debug_rows: List[Dict[str, Any]] = []
         errors: List[Tuple[int, Exception]] = []
 
+        outage = threading.Event()
+        fatal_errors = []
+
         def _run_plan_job(job):
             bi, core_start, core_end, candidate = job
             job_label = f"pwin={bi+1}/{len(jobs)}"
-            local_groups, rem, meta = _plan_candidate_adaptive(candidate, True, job_label, 0)
+            checkpoint = _window_checkpoint(cfg, "planner", PLANNER_PROMPT, candidate,
+                                            profile, args, book_plan, core_start, core_end, policy=policy)
+            saved = _cache_read(cfg, checkpoint)
+            if isinstance(saved, dict) and isinstance(saved.get("cuts"), list):
+                cuts_saved = saved["cuts"]
+                if all(isinstance(x, int) and core_start <= x <= core_end for x in cuts_saved):
+                    log(f"[PLANNER_WINDOW_RESUMED] {job_label}")
+                    return bi, core_start, core_end, candidate, cuts_saved, {"mode": "checkpoint"}
+            if outage.is_set():
+                raise fatal_errors[0]
+            try:
+                local_groups, rem, meta = _plan_candidate_adaptive(candidate, True, job_label, 0)
+            except (LLMTransientError, LLMRequestError) as exc:
+                fatal_errors.append(exc)
+                outage.set()
+                raise
             if rem:
                 raise RuntimeError(f"parallel planner returned carry in final window: {job_label}")
             local_cuts = []
@@ -3763,6 +3945,7 @@ def llm_plan_chunks(
                 end_pos = uid_to_pos[end_uid]
                 if core_start <= end_pos <= core_end:
                     local_cuts.append(end_pos)
+            _cache_write(cfg, checkpoint, {"cuts": local_cuts})
             return bi, core_start, core_end, candidate, local_cuts, meta
 
         with ThreadPoolExecutor(max_workers=min(llm_concurrency, len(jobs))) as ex:
@@ -3785,6 +3968,8 @@ def llm_plan_chunks(
 
         if errors:
             errors.sort(key=lambda x: x[0])
+            if fatal_errors:
+                raise fatal_errors[0]
             raise RuntimeError("PARALLEL_PLANNER_FAILED " + "; ".join(f"batch={i+1}:{e}" for i, e in errors[:5]))
 
         cuts.add(len(units) - 1)

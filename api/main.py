@@ -194,16 +194,17 @@ def fail_job(job_id: str, stage: str, code: str, message: str, details: Optional
     err: Dict[str, Any] = {"code": code, "stage": stage, "message": message}
     if details:
         err["details"] = details[-12000:]
+    progress = min(99, int(read_status(job_id).get("progress") or 0))
     write_status(
         job_id,
         status="failed",
         stage=stage,
-        progress=100,
+        progress=progress,
         message=message,
         error=err,
         completed_at=utc_now(),
     )
-    emit_event(job_id, level="error", stage=stage, progress=100, message=message, code=code)
+    emit_event(job_id, level="error", stage=stage, progress=progress, message=message, code=code)
 
 
 def normalize_ocr_for_chunker(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -323,6 +324,8 @@ def chunker_command(input_folder: Path, output_root: Path) -> list[str]:
         "--llm-model",
         CHUNKER_LLM_MODEL,
     ]
+    if os.getenv("CHUNKER_LLM_RESPONSE_FORMAT_JSON", "false").lower() in {"1", "true", "yes"}:
+        cmd.append("--response-format-json")
     if CHUNKER_LLM_URLS:
         cmd += ["--llm-urls", CHUNKER_LLM_URLS]
     elif CHUNKER_LLM_HOST and CHUNKER_LLM_PORTS:
@@ -387,6 +390,7 @@ def user_friendly_chunker_progress(job_id: str, line: str, memory: Dict[str, Any
 
 
 _TRANSIENT_FAILURE_MARKERS = (
+    "llm_transient_failure",
     "http 408",
     "http 425",
     "http 429",
@@ -475,8 +479,10 @@ def _schedule_transient_requeue(job_id: str, delay: float) -> None:
 
 def requeue_transient_failure(job_id: str, exc: BaseException) -> bool:
     """Return True when a transient Chunker failure was converted to requeue."""
-    if CHUNKER_TRANSIENT_MAX_REQUEUES <= 0 or not is_transient_chunker_error(exc):
+    semantic = "LLM_SEMANTIC_RETRY_EXHAUSTED" in str(exc)
+    if CHUNKER_TRANSIENT_MAX_REQUEUES <= 0 or not (semantic or is_transient_chunker_error(exc)):
         return False
+    reason = "Invalid LLM output" if semantic else "Transient LLM/network failure"
     status = read_status(job_id)
     used = int(status.get("transient_requeues") or 0)
     if used >= CHUNKER_TRANSIENT_MAX_REQUEUES:
@@ -498,13 +504,14 @@ def requeue_transient_failure(job_id: str, exc: BaseException) -> bool:
         # Do not publish 100% while the same downstream job is still recoverable.
         progress=min(99, int(status.get("progress") or 0)),
         message=(
-            f"Transient LLM failure; retry {retry_number}/"
+            f"{reason}; retry {retry_number}/"
             f"{CHUNKER_TRANSIENT_MAX_REQUEUES} will return to the queue in {delay:.0f}s"
         ),
         error=None,
         completed_at=None,
         transient_requeues=retry_number,
         transient_retry_delay_sec=delay,
+        retry_not_before=time.time() + delay,
         last_transient_error=details,
     )
     emit_event(
@@ -514,7 +521,7 @@ def requeue_transient_failure(job_id: str, exc: BaseException) -> bool:
         progress=min(99, int(status.get("progress") or 0)),
         code="CHUNKER_TRANSIENT_REQUEUED",
         message=(
-            f"Transient LLM/network failure; requeueing semantic chunking "
+            f"{reason}; requeueing semantic chunking "
             f"({retry_number}/{CHUNKER_TRANSIENT_MAX_REQUEUES})"
         ),
     )
@@ -525,6 +532,8 @@ def run_chunker(job_id: str, input_folder: Path, output_root: Path) -> Path:
     p = paths_for(job_id)
     output_root.mkdir(parents=True, exist_ok=True)
     cmd = chunker_command(input_folder, output_root)
+    # A startup failure must not be reported with the previous run's manifest.
+    (output_root / "run_manifest.json").unlink(missing_ok=True)
     progress_memory: Dict[str, Any] = {}
 
     retry_count = int(read_status(job_id).get("transient_requeues") or 0)
@@ -698,9 +707,9 @@ def run_job(job_id: str) -> None:
     except Exception as exc:
         status = read_status(job_id)
         stage = str(status.get("stage") or "unknown")
-        # Only semantic/LLM transport failures are automatically requeued. OCR,
-        # malformed input, context/validation errors and other deterministic
-        # failures remain terminal and visible to the operator.
+        # Transport failures and explicitly exhausted semantic corrections
+        # get a bounded requeue; malformed OCR, permanent request errors and
+        # structural hard-limit failures remain terminal.
         if stage not in {"ocr", "normalizing"} and requeue_transient_failure(job_id, exc):
             return
         if stage == "ocr":
@@ -755,7 +764,11 @@ def startup_reconcile() -> None:
             if status.get("status") in {"queued", "processing", "cancel_requested"}:
                 jid = str(status.get("job_id") or status_path.parent.name)
                 if status.get('status') == 'queued':
-                    _submit_job(jid, status)
+                    if status.get('stage') == 'retry_wait':
+                        delay = max(0.0, float(status.get('retry_not_before') or 0) - time.time())
+                        _schedule_transient_requeue(jid, delay)
+                    else:
+                        _submit_job(jid, status)
                     continue
                 recoverable = (
                     (status.get('stage_mode') == 'ocr-only' and paths_for(jid)['ocr_raw'].exists())
@@ -804,6 +817,37 @@ def ready(input_type: str = "pdf") -> Dict[str, Any]:
     if not all(required.values()):
         raise HTTPException(status_code=503, detail={"status": "not_ready", "input_type": input_type, "checks": checks})
     return {"status": "ready", "input_type": input_type, "checks": checks}
+
+
+def inherit_semantic_cache(job_id: str, previous_id: str, input_sha256: str) -> bool:
+    """Best-effort reuse on a controlled manual retry. Never reuse final outputs."""
+    try:
+        if str(uuid.UUID(previous_id)) != previous_id or previous_id == job_id:
+            return False
+        previous = read_status(previous_id)
+        if (not previous.get("controlled") or previous.get("status") != "failed"
+                or previous.get("input_sha256") != input_sha256 or not input_sha256
+                or previous.get("stage_mode") != "full"):
+            return False
+        src = paths_for(previous_id)["chunker_root"] / "_llm_cache"
+        dst = paths_for(job_id)["chunker_root"] / "_llm_cache"
+        if not src.is_dir() or src.is_symlink():
+            return False
+        # The cache contains only data, not executable files. Skip links.
+        for directory, dirs, files in os.walk(src, followlinks=False):
+            here = Path(directory)
+            dirs[:] = [d for d in dirs if not (here / d).is_symlink()]
+            for filename in files:
+                source = here / filename
+                if source.is_symlink() or source.suffix != ".json" or not source.is_file():
+                    continue
+                target = dst / source.relative_to(src)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    shutil.copy2(source, target)
+        return True
+    except Exception:
+        return False  # cache loss is a performance issue, not a submission failure
 
 
 async def _create_job(
@@ -894,6 +938,9 @@ async def _create_job(
         "result": None,
         "transient_requeues": 0,
     }
+    previous_id = request.headers.get("X-Chunker-Resume-From")
+    if initial["controlled"] and stage_mode == "full" and previous_id:
+        initial["cache_inherited"] = inherit_semantic_cache(jid, previous_id, digest.hexdigest())
     atomic_write_json(p["status"], initial)
     emit_event(jid, level="info", stage="queued", progress=0, message=initial["message"])
     _submit_job(jid, initial)
